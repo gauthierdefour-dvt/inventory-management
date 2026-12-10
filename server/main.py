@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
-from datetime import datetime
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
@@ -124,6 +124,18 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    trend: str
+    restock_qty: int
+    unit_cost: float
+    restock_cost: float
+
+class CreateRestockingOrderRequest(BaseModel):
+    budget: float
+    items: List[RestockingOrderItem]
+
 class Task(BaseModel):
     id: str
     title: str
@@ -141,6 +153,10 @@ class CreateTaskRequest(BaseModel):
 # App.vue uses to decide whether a task lives locally or on the API.
 tasks: list = []
 _task_counter: list = [0]
+
+# In-memory restocking orders (reset on server restart — consistent with other in-memory data)
+restocking_orders: list = []
+_restocking_order_counter: list = [0]
 
 # API endpoints
 @app.get("/")
@@ -326,6 +342,83 @@ def get_monthly_trends():
     result = list(months.values())
     result.sort(key=lambda x: x['month'])
     return result
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 0):
+    """Return demand forecast items ranked by trend, greedy-selected within budget."""
+    inv_by_sku = {item['sku']: item for item in inventory_items}
+    trend_priority = {'increasing': 0, 'stable': 1, 'decreasing': 2}
+
+    candidates = []
+    for f in demand_forecasts:
+        restock_qty = f['forecasted_demand'] - f['current_demand']
+        if restock_qty <= 0:
+            continue
+        inv = inv_by_sku.get(f['item_sku'])
+        # Fall back to $50 unit cost when SKU has no matching inventory record
+        unit_cost = inv['unit_cost'] if inv else 50.0
+        candidates.append({
+            'sku': f['item_sku'],
+            'name': f['item_name'],
+            'trend': f['trend'],
+            'trend_priority': trend_priority.get(f['trend'].lower(), 3),
+            'current_demand': f['current_demand'],
+            'forecasted_demand': f['forecasted_demand'],
+            'restock_qty': restock_qty,
+            'unit_cost': unit_cost,
+            'restock_cost': round(restock_qty * unit_cost, 2),
+            'selected': False,
+        })
+
+    candidates.sort(key=lambda x: x['trend_priority'])
+
+    remaining = budget
+    for item in candidates:
+        if item['restock_cost'] <= remaining:
+            item['selected'] = True
+            remaining -= item['restock_cost']
+
+    return {
+        'budget': budget,
+        'total_cost': round(budget - remaining, 2),
+        'remaining': round(remaining, 2),
+        'items': candidates,
+    }
+
+
+@app.get("/api/restocking/orders")
+def get_restocking_orders_list():
+    """List all submitted restocking orders."""
+    return restocking_orders
+
+
+@app.post("/api/restocking/orders")
+def create_restocking_order(request: CreateRestockingOrderRequest):
+    """Submit a restocking order and compute lead time from total cost."""
+    _restocking_order_counter[0] += 1
+    total_cost = round(sum(item.restock_cost for item in request.items), 2)
+
+    if total_cost < 5000:
+        lead_time = 5
+    elif total_cost <= 20000:
+        lead_time = 10
+    else:
+        lead_time = 14
+
+    now = datetime.now()
+    order = {
+        'id': f'RST-{str(_restocking_order_counter[0]).zfill(3)}',
+        'budget': request.budget,
+        'items': [item.model_dump() for item in request.items],
+        'total_cost': total_cost,
+        'lead_time_days': lead_time,
+        'expected_delivery': (now + timedelta(days=lead_time)).strftime('%Y-%m-%dT%H:%M:%S'),
+        'submitted_at': now.strftime('%Y-%m-%dT%H:%M:%S'),
+        'status': 'Processing',
+    }
+    restocking_orders.append(order)
+    return order
+
 
 @app.post("/api/purchase-orders", response_model=PurchaseOrder)
 def create_purchase_order(request: CreatePurchaseOrderRequest):
